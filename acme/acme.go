@@ -83,11 +83,12 @@ const (
 //	client := &Client{Key: key}
 type Client struct {
 	// Key is the account key used to register with a CA and sign requests.
-	// Key.Public() must return a *rsa.PublicKey or *ecdsa.PublicKey.
+	// Key.Public() must return a *rsa.PublicKey, *ecdsa.PublicKey, or
+	// *mldsa.PublicKey.
 	//
 	// The following algorithms are supported:
-	// RS256, ES256, ES384 and ES512.
-	// See RFC 7518 for more details about the algorithms.
+	// RS256, ES256, ES384, ES512, ML-DSA-44, ML-DSA-65 and ML-DSA-87.
+	// See RFC 7518 and RFC 9964 for more details about the algorithms.
 	Key crypto.Signer
 
 	// HTTPClient optionally specifies an HTTP client to use

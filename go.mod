@@ -1,6 +1,6 @@
 module github.com/tailscale/golang-x-crypto
 
-go 1.25.0
+go 1.27.0
 
 require (
 	golang.org/x/net v0.56.0 // tagx:ignore

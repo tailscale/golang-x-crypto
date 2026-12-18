@@ -8,12 +8,14 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -353,6 +355,22 @@ func (s *customTestSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, e
 	return s.sig, nil
 }
 
+type customTestMessageSigner struct {
+	customTestSigner
+	msg  []byte
+	opts crypto.SignerOpts
+}
+
+func (s *customTestMessageSigner) Sign(io.Reader, []byte, crypto.SignerOpts) ([]byte, error) {
+	return nil, errors.New("customTestSigner: Sign() called instead of SignMessage()")
+}
+
+func (s *customTestMessageSigner) SignMessage(_ io.Reader, msg []byte, opts crypto.SignerOpts) ([]byte, error) {
+	s.msg = msg
+	s.opts = opts
+	return s.sig, nil
+}
+
 func TestJWSEncodeJSONCustom(t *testing.T) {
 	claims := struct{ Msg string }{"hello"}
 	const (
@@ -391,23 +409,32 @@ func TestJWSEncodeJSONCustom(t *testing.T) {
 	)
 
 	tt := []struct {
-		alg, phead    string
+		name, phead   string
 		pub           crypto.PublicKey
 		stdsig, jwsig string
+		msgSigner     bool
 	}{
-		{"ES256", es256phead, testKeyEC.Public(), es256stdsig, es256jwsig},
-		{"RS256", rs256phead, testKey.Public(), testsig, testsig},
+		{"ES256", es256phead, testKeyEC.Public(), es256stdsig, es256jwsig, false},
+		{"RS256", rs256phead, testKey.Public(), testsig, testsig, false},
+		{"ES256-MessageSigner", es256phead, testKeyEC.Public(), es256stdsig, es256jwsig, true},
+		{"RS256-MessageSigner", rs256phead, testKey.Public(), testsig, testsig, true},
 	}
 	for _, tc := range tt {
 		tc := tc
-		t.Run(tc.alg, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			stdsig, err := base64.RawStdEncoding.DecodeString(tc.stdsig)
 			if err != nil {
 				t.Errorf("couldn't decode test vector: %v", err)
 			}
-			signer := &customTestSigner{
+			cs := customTestSigner{
 				sig: stdsig,
 				pub: tc.pub,
+			}
+			var signer crypto.Signer = &cs
+			var ms *customTestMessageSigner
+			if tc.msgSigner {
+				ms = &customTestMessageSigner{customTestSigner: cs}
+				signer = ms
 			}
 
 			b, err := jwsEncodeJSON(claims, signer, noKeyID, "nonce", "url")
@@ -426,6 +453,14 @@ func TestJWSEncodeJSONCustom(t *testing.T) {
 			}
 			if j.Sig != tc.jwsig {
 				t.Errorf("j.Sig = %q\nwant %q", j.Sig, tc.jwsig)
+			}
+			if ms != nil {
+				if want := tc.phead + "." + payload; string(ms.msg) != want {
+					t.Errorf("msg = %q; want %q", ms.msg, want)
+				}
+				if ms.opts != crypto.SHA256 {
+					t.Errorf("opts = %v; want %v", ms.opts, crypto.SHA256)
+				}
 			}
 		})
 	}
@@ -546,5 +581,70 @@ func TestJWKThumbprintErrUnsupportedKey(t *testing.T) {
 	_, err := JWKThumbprint(struct{}{})
 	if err != ErrUnsupportedKey {
 		t.Errorf("err = %q; want %q", err, ErrUnsupportedKey)
+	}
+}
+
+func TestJWSEncodeJSONMLDSA(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := struct{ Msg string }{"Hello JWS"}
+	b, err := jwsEncodeJSON(claims, key, noKeyID, "nonce", "url")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jws struct{ Protected, Payload, Signature string }
+	if err := json.Unmarshal(b, &jws); err != nil {
+		t.Fatal(err)
+	}
+
+	ph, err := base64.RawURLEncoding.DecodeString(jws.Protected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var head struct {
+		Alg string
+		JWK struct{ Alg, Kty, Pub string }
+	}
+	if err := json.Unmarshal(ph, &head); err != nil {
+		t.Fatal(err)
+	}
+	if head.Alg != "ML-DSA-44" {
+		t.Errorf("alg = %q; want ML-DSA-44", head.Alg)
+	}
+	if head.JWK.Kty != "AKP" || head.JWK.Alg != "ML-DSA-44" {
+		t.Errorf("jwk = %+v; want kty AKP, alg ML-DSA-44", head.JWK)
+	}
+	if want := base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()); head.JWK.Pub != want {
+		t.Errorf("jwk pub doesn't match public key")
+	}
+
+	sig, err := base64.RawURLEncoding.DecodeString(jws.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sig) != mldsa.MLDSA44().SignatureSize() {
+		t.Errorf("signature length = %d; want %d", len(sig), mldsa.MLDSA44().SignatureSize())
+	}
+	if err := mldsa.Verify(key.PublicKey(), []byte(jws.Protected+"."+jws.Payload), sig, nil); err != nil {
+		t.Errorf("signature doesn't verify with an empty context: %v", err)
+	}
+}
+
+func TestJWKThumbprintMLDSA(t *testing.T) {
+	// Example key from RFC 9964 Figure 1: ML-DSA-44 with an all-zero seed,
+	// whose "kid" is its RFC 7638 thumbprint.
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o"
+	got, err := JWKThumbprint(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("thumbprint = %q; want %q", got, want)
 	}
 }
